@@ -37,6 +37,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Slider } from "@/components/ui/slider";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   fmtSize,
   fmtTime,
@@ -1166,11 +1167,15 @@ function ExportPanel({
   urls,
   clips,
   totalDuration,
+  masterMute,
+  masterVol,
 }: {
   project: Project;
   urls: UrlMap;
   clips: Clip[];
   totalDuration: number;
+  masterMute: boolean;
+  masterVol: number;
 }) {
   const [status, setStatus] = useState<"idle" | "loading" | "rendering" | "done" | "error">("idle");
   const [progress, setProgress] = useState(0);
@@ -1185,11 +1190,27 @@ function ExportPanel({
       const { FFmpeg } = await import("@ffmpeg/ffmpeg");
       const { fetchFile, toBlobURL } = await import("@ffmpeg/util");
       const ffmpeg = new FFmpeg();
-      const CORE = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
-      await ffmpeg.load({
-        coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
-        wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
-      });
+      ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
+      const CDNS = [
+        "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd",
+        "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd",
+      ];
+      let loaded = false;
+      let lastErr: unknown = null;
+      for (const CORE of CDNS) {
+        try {
+          await ffmpeg.load({
+            coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
+            wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
+          });
+          loaded = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          console.warn("FFmpeg load failed from", CORE, err);
+        }
+      }
+      if (!loaded) throw new Error(`Failed to load FFmpeg core: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
 
       ffmpeg.on("progress", (p) => setProgress(Math.min(100, Math.round(p.progress * 100))));
 
@@ -1230,10 +1251,11 @@ function ExportPanel({
           "-pix_fmt",
           "yuv420p",
         ];
-        if (c.keepAudio) {
+        const effVol = masterMute ? 0 : c.volume * masterVol;
+        if (c.keepAudio && !masterMute) {
           args.push(
             "-af",
-            `volume=${c.volume}`,
+            `volume=${effVol}`,
             "-c:a",
             "aac",
             "-b:a",
@@ -1249,7 +1271,7 @@ function ExportPanel({
         await ffmpeg.exec(args);
 
         // Ensure audio exists — re-encode with silence if muted
-        if (!c.keepAudio) {
+        if (!c.keepAudio || masterMute) {
           const withAudio = `c_${i}_a.mp4`;
           await ffmpeg.exec([
             "-f",
