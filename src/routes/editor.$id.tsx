@@ -1432,3 +1432,161 @@ function Row({ k, v }: { k: string; v: string }) {
     </div>
   );
 }
+
+/* ---------------- Reel preview player ---------------- */
+function PreviewDialog({
+  clips,
+  urls,
+  music,
+  masterMute,
+  masterVol,
+  onClose,
+}: {
+  clips: Clip[];
+  urls: UrlMap;
+  music: Project["music"];
+  masterMute: boolean;
+  masterVol: number;
+  onClose: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const musicRef = useRef<HTMLAudioElement>(null);
+  const [index, setIndex] = useState(0);
+  const [playing, setPlaying] = useState(true);
+  const [elapsed, setElapsed] = useState(0);
+  const cumStarts = useMemo(() => {
+    const arr: number[] = [];
+    let acc = 0;
+    for (const c of clips) {
+      arr.push(acc);
+      acc += Math.max(0, c.end - c.start);
+    }
+    return arr;
+  }, [clips]);
+  const total = cumStarts.length ? cumStarts[cumStarts.length - 1] + Math.max(0, clips[clips.length - 1].end - clips[clips.length - 1].start) : 0;
+
+  const currentClip = clips[index];
+  const currentUrl = currentClip ? urls[currentClip.videoId] : undefined;
+
+  // Load new clip on index change
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !currentClip) return;
+    const onLoaded = () => {
+      v.currentTime = currentClip.start;
+      if (playing) v.play().catch(() => {});
+    };
+    v.addEventListener("loadedmetadata", onLoaded, { once: true });
+    return () => v.removeEventListener("loadedmetadata", onLoaded);
+  }, [index, currentClip, playing]);
+
+  // Apply mute/volume live
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !currentClip) return;
+    const muted = masterMute || !currentClip.keepAudio;
+    v.muted = muted;
+    v.volume = Math.max(0, Math.min(1, currentClip.volume * masterVol));
+  }, [currentClip, masterMute, masterVol]);
+
+  // Music sync
+  useEffect(() => {
+    const m = musicRef.current;
+    if (!m || !music) return;
+    m.volume = music.volume;
+    m.loop = music.loop;
+    if (playing) m.play().catch(() => {});
+    else m.pause();
+  }, [music, playing]);
+
+  function handleTimeUpdate() {
+    const v = videoRef.current;
+    if (!v || !currentClip) return;
+    setElapsed(cumStarts[index] + Math.max(0, v.currentTime - currentClip.start));
+    if (v.currentTime >= currentClip.end - 0.02) {
+      if (index + 1 < clips.length) {
+        setIndex(index + 1);
+      } else {
+        v.pause();
+        setPlaying(false);
+        const m = musicRef.current;
+        if (m) m.pause();
+      }
+    }
+  }
+
+  function togglePlay() {
+    const v = videoRef.current;
+    const m = musicRef.current;
+    if (!v) return;
+    if (v.paused) {
+      v.play().catch(() => {});
+      m?.play().catch(() => {});
+      setPlaying(true);
+    } else {
+      v.pause();
+      m?.pause();
+      setPlaying(false);
+    }
+  }
+
+  function restart() {
+    setIndex(0);
+    setElapsed(0);
+    setPlaying(true);
+    const m = musicRef.current;
+    if (m) {
+      m.currentTime = 0;
+      m.play().catch(() => {});
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Reel Preview</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="relative mx-auto aspect-[9/16] w-full max-w-[300px] overflow-hidden rounded-xl bg-black">
+            {currentUrl ? (
+              <video
+                ref={videoRef}
+                key={currentClip?.id}
+                src={currentUrl}
+                autoPlay
+                playsInline
+                onTimeUpdate={handleTimeUpdate}
+                className="h-full w-full object-contain"
+              />
+            ) : (
+              <div className="grid h-full place-items-center text-xs text-muted-foreground">
+                No clips
+              </div>
+            )}
+            {music && urls[music.id] && (
+              <audio ref={musicRef} src={urls[music.id]} />
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="icon" variant="secondary" onClick={togglePlay}>
+              {playing ? <PauseIcon className="h-4 w-4" /> : <PlayIcon className="h-4 w-4" />}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={restart}>
+              Restart
+            </Button>
+            <div className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">
+              {fmtTime(elapsed)} / {fmtTime(total)}
+            </div>
+          </div>
+          <div className="text-[11px] text-muted-foreground">
+            Clip {index + 1} of {clips.length}
+            {currentClip && ` · ${currentClip.name}`}
+            {masterMute && " · original audio muted"}
+            {music && ` · music ${Math.round(music.volume * 100)}%`}
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
