@@ -698,6 +698,9 @@ function ReelPanel({
   onUpdateMusic: (patch: Partial<NonNullable<Project["music"]>>) => void;
 }) {
   const [tab, setTab] = useState<"reel" | "audio" | "ai" | "export">("reel");
+  const [masterMute, setMasterMute] = useState(false);
+  const [masterVol, setMasterVol] = useState(1);
+  const [showPreview, setShowPreview] = useState(false);
   const orderedClips = useMemo(
     () =>
       project.order
@@ -733,16 +736,68 @@ function ReelPanel({
 
       <div className="flex-1 overflow-y-auto p-3">
         {tab === "reel" && (
-          <ReelList
-            clips={orderedClips}
-            videos={project.videos}
-            urls={urls}
-            onReorder={onReorder}
-            onDelete={onDeleteClip}
-            onDuplicate={onDuplicateClip}
-            onUpdate={onUpdateClip}
-            totalDuration={totalDuration}
-          />
+          <div className="space-y-3">
+            {orderedClips.length > 0 && (
+              <>
+                <Button
+                  className="w-full"
+                  onClick={() => setShowPreview(true)}
+                  disabled={orderedClips.length === 0}
+                >
+                  <PlayIcon className="mr-2 h-4 w-4" />
+                  Preview Reel ({fmtTime(totalDuration)})
+                </Button>
+                <div className="rounded-xl border border-border bg-background p-3 space-y-3">
+                  <div className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
+                    Master Audio
+                  </div>
+                  <label className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-2">
+                      {masterMute ? <VolumeXIcon className="h-3.5 w-3.5" /> : <Volume2Icon className="h-3.5 w-3.5" />}
+                      Mute all original audio
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={masterMute}
+                      onChange={(e) => setMasterMute(e.target.checked)}
+                    />
+                  </label>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>Original audio volume</span>
+                      <span>{Math.round(masterVol * 100)}%</span>
+                    </div>
+                    <Slider
+                      value={[masterVol * 100]}
+                      min={0}
+                      max={100}
+                      onValueChange={([v]) => setMasterVol(v / 100)}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+            <ReelList
+              clips={orderedClips}
+              videos={project.videos}
+              urls={urls}
+              onReorder={onReorder}
+              onDelete={onDeleteClip}
+              onDuplicate={onDuplicateClip}
+              onUpdate={onUpdateClip}
+              totalDuration={totalDuration}
+            />
+            {showPreview && (
+              <PreviewDialog
+                clips={orderedClips}
+                urls={urls}
+                music={project.music}
+                masterMute={masterMute}
+                masterVol={masterVol}
+                onClose={() => setShowPreview(false)}
+              />
+            )}
+          </div>
         )}
         {tab === "audio" && (
           <AudioPanel
@@ -755,7 +810,14 @@ function ReelPanel({
         )}
         {tab === "ai" && <AIHelpers />}
         {tab === "export" && (
-          <ExportPanel project={project} urls={urls} clips={orderedClips} totalDuration={totalDuration} />
+          <ExportPanel
+            project={project}
+            urls={urls}
+            clips={orderedClips}
+            totalDuration={totalDuration}
+            masterMute={masterMute}
+            masterVol={masterVol}
+          />
         )}
       </div>
     </aside>
