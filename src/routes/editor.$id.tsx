@@ -33,6 +33,8 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import ffmpegCoreUrl from "@ffmpeg/core?url";
+import ffmpegWasmUrl from "@ffmpeg/core/wasm?url";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -795,6 +797,12 @@ function ReelPanel({
                 music={project.music}
                 masterMute={masterMute}
                 masterVol={masterVol}
+                onMasterMuteChange={setMasterMute}
+                onMasterVolChange={setMasterVol}
+                onUpdateClip={onUpdateClip}
+                onImportMusic={onImportMusic}
+                onRemoveMusic={onRemoveMusic}
+                onUpdateMusic={onUpdateMusic}
                 onClose={() => setShowPreview(false)}
               />
             )}
@@ -1182,35 +1190,66 @@ function ExportPanel({
   const [message, setMessage] = useState<string>("");
   const [outUrl, setOutUrl] = useState<string | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (outUrl) URL.revokeObjectURL(outUrl);
+    };
+  }, [outUrl]);
+
+  function downloadExport() {
+    if (!outUrl) return;
+    const a = document.createElement("a");
+    a.href = outUrl;
+    a.download = `${project.name.replace(/[^a-z0-9-_ ]/gi, "").trim() || "reel"}.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
   async function doExport() {
     if (clips.length === 0) return;
     try {
+      if (outUrl) {
+        URL.revokeObjectURL(outUrl);
+        setOutUrl(null);
+      }
       setStatus("loading");
       setMessage("Loading FFmpeg (first run downloads ~30MB)…");
       const { FFmpeg } = await import("@ffmpeg/ffmpeg");
       const { fetchFile, toBlobURL } = await import("@ffmpeg/util");
-      const ffmpeg = new FFmpeg();
-      ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
-      const CDNS = [
-        "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd",
-        "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd",
-      ];
-      let loaded = false;
+      let ffmpeg: InstanceType<typeof FFmpeg> | null = null;
       let lastErr: unknown = null;
-      for (const CORE of CDNS) {
-        try {
-          await ffmpeg.load({
+      const remoteCores = [
+        "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd",
+        "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd",
+      ];
+      const candidates = [
+        { label: "bundled", coreURL: ffmpegCoreUrl, wasmURL: ffmpegWasmUrl },
+        ...(await Promise.all(
+          remoteCores.map(async (CORE) => ({
+            label: CORE,
             coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
             wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
+          })),
+        )),
+      ];
+      for (const candidate of candidates) {
+        try {
+          ffmpeg?.terminate();
+          ffmpeg = new FFmpeg();
+          ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
+          await ffmpeg.load({
+            coreURL: candidate.coreURL,
+            wasmURL: candidate.wasmURL,
           });
-          loaded = true;
           break;
         } catch (err) {
           lastErr = err;
-          console.warn("FFmpeg load failed from", CORE, err);
+          console.warn("FFmpeg load failed from", candidate.label, err);
+          ffmpeg = null;
         }
       }
-      if (!loaded) throw new Error(`Failed to load FFmpeg core: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
+      if (!ffmpeg) throw new Error(`Failed to load video exporter: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
 
       ffmpeg.on("progress", (p) => setProgress(Math.min(100, Math.round(p.progress * 100))));
 
@@ -1219,11 +1258,33 @@ function ExportPanel({
       // Write each unique video once
       const uniqueVids = Array.from(new Set(clips.map((c) => c.videoId)));
       const vidFile = new Map<string, string>();
+      const hasAudio = new Map<string, boolean>();
       for (const vid of uniqueVids) {
+        if (!urls[vid]) throw new Error("A clip source is missing. Re-import the video and try again.");
         const blob = await (await fetch(urls[vid])).blob();
         const name = `src_${vid}.mp4`;
         await ffmpeg.writeFile(name, await fetchFile(blob));
         vidFile.set(vid, name);
+        const probeOut = `probe_${vid}.txt`;
+        await ffmpeg.ffprobe([
+          "-v",
+          "error",
+          "-select_streams",
+          "a:0",
+          "-show_entries",
+          "stream=codec_type",
+          "-of",
+          "csv=p=0",
+          name,
+          "-o",
+          probeOut,
+        ]).catch(() => undefined);
+        try {
+          const probeData = (await ffmpeg.readFile(probeOut)) as Uint8Array;
+          hasAudio.set(vid, new TextDecoder().decode(probeData).trim().length > 0);
+        } catch {
+          hasAudio.set(vid, false);
+        }
       }
 
       // Cut each clip
@@ -1235,6 +1296,11 @@ function ExportPanel({
         const dur = Math.max(0.05, c.end - c.start);
         const src = vidFile.get(c.videoId)!;
         const vf = `scale=${project.width}:${project.height}:force_original_aspect_ratio=decrease,pad=${project.width}:${project.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${project.fps}`;
+        const effVol = masterMute ? 0 : c.volume * masterVol;
+        const useOriginalAudio = c.keepAudio && !masterMute && effVol > 0 && hasAudio.get(c.videoId);
+        const af = [`volume=${effVol}`];
+        if (c.fadeIn > 0) af.push(`afade=t=in:st=0:d=${Math.min(c.fadeIn, dur)}`);
+        if (c.fadeOut > 0) af.push(`afade=t=out:st=${Math.max(0, dur - c.fadeOut)}:d=${Math.min(c.fadeOut, dur)}`);
         const args = [
           "-ss",
           c.start.toString(),
@@ -1242,6 +1308,8 @@ function ExportPanel({
           src,
           "-t",
           dur.toString(),
+          "-map",
+          "0:v:0",
           "-vf",
           vf,
           "-c:v",
@@ -1251,35 +1319,43 @@ function ExportPanel({
           "-pix_fmt",
           "yuv420p",
         ];
-        const effVol = masterMute ? 0 : c.volume * masterVol;
-        if (c.keepAudio && !masterMute) {
+        if (useOriginalAudio) {
           args.push(
+            "-map",
+            "0:a:0",
             "-af",
-            `volume=${effVol}`,
+            af.join(","),
             "-c:a",
             "aac",
             "-b:a",
             "128k",
             "-ar",
             "44100",
+            "-ac",
+            "2",
           );
         } else {
           args.push("-an");
-          // still need an audio track for concat consistency: add silence
         }
         args.push("-y", out);
         await ffmpeg.exec(args);
 
-        // Ensure audio exists — re-encode with silence if muted
-        if (!c.keepAudio || masterMute) {
+        // Ensure every segment has a matching audio track for reliable concat.
+        if (!useOriginalAudio) {
           const withAudio = `c_${i}_a.mp4`;
           await ffmpeg.exec([
             "-f",
             "lavfi",
+            "-t",
+            dur.toString(),
             "-i",
             `anullsrc=r=44100:cl=stereo`,
             "-i",
             out,
+            "-map",
+            "1:v:0",
+            "-map",
+            "0:a:0",
             "-shortest",
             "-c:v",
             "copy",
@@ -1314,23 +1390,33 @@ function ExportPanel({
       ]);
 
       let finalName = joined;
-      if (project.music && urls[project.music.id]) {
+      if (project.music && urls[project.music.id] && project.music.volume > 0) {
         setMessage("Mixing music…");
         const musicBlob = await (await fetch(urls[project.music.id])).blob();
-        await ffmpeg.writeFile("music.dat", await fetchFile(musicBlob));
+        const ext = project.music.name.split(".").pop()?.replace(/[^a-z0-9]/gi, "") || "dat";
+        const musicName = `music.${ext}`;
+        await ffmpeg.writeFile(musicName, await fetchFile(musicBlob));
         const musicVol = project.music.volume;
         finalName = "final.mp4";
-        await ffmpeg.exec([
+        const musicFilters = [
+          `atrim=start=${Math.max(0, project.music.start || 0)}`,
+          "asetpts=PTS-STARTPTS",
+          `volume=${musicVol}`,
+        ];
+        if (project.music.fadeIn > 0) musicFilters.push(`afade=t=in:st=0:d=${Math.min(project.music.fadeIn, totalDuration)}`);
+        if (project.music.fadeOut > 0) musicFilters.push(`afade=t=out:st=${Math.max(0, totalDuration - project.music.fadeOut)}:d=${Math.min(project.music.fadeOut, totalDuration)}`);
+        const mixArgs = [
           "-i",
           joined,
-          "-stream_loop",
-          project.music.loop ? "-1" : "0",
+        ];
+        if (project.music.loop) mixArgs.push("-stream_loop", "-1");
+        mixArgs.push(
           "-i",
-          "music.dat",
+          musicName,
           "-filter_complex",
-          `[1:a]volume=${musicVol}[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0[a]`,
+          `[1:a]${musicFilters.join(",")}[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0[a]`,
           "-map",
-          "0:v",
+          "0:v:0",
           "-map",
           "[a]",
           "-c:v",
@@ -1342,7 +1428,8 @@ function ExportPanel({
           "-shortest",
           "-y",
           finalName,
-        ]);
+        );
+        await ffmpeg.exec(mixArgs);
       }
 
       setMessage("Finalizing…");
@@ -1393,11 +1480,9 @@ function ExportPanel({
         <div className="space-y-3 rounded-xl border border-border bg-background p-3">
           <video src={outUrl} controls className="w-full rounded-md bg-black" />
           <div className="flex gap-2">
-            <a href={outUrl} download={`${project.name}.mp4`} className="flex-1">
-              <Button className="w-full" size="sm">
-                <DownloadIcon className="mr-1.5 h-3.5 w-3.5" /> Download
-              </Button>
-            </a>
+            <Button className="flex-1" size="sm" onClick={downloadExport}>
+              <DownloadIcon className="mr-1.5 h-3.5 w-3.5" /> Download
+            </Button>
             <Button
               size="sm"
               variant="secondary"
@@ -1440,6 +1525,12 @@ function PreviewDialog({
   music,
   masterMute,
   masterVol,
+  onMasterMuteChange,
+  onMasterVolChange,
+  onUpdateClip,
+  onImportMusic,
+  onRemoveMusic,
+  onUpdateMusic,
   onClose,
 }: {
   clips: Clip[];
@@ -1447,13 +1538,21 @@ function PreviewDialog({
   music: Project["music"];
   masterMute: boolean;
   masterVol: number;
+  onMasterMuteChange: (v: boolean) => void;
+  onMasterVolChange: (v: number) => void;
+  onUpdateClip: (id: string, patch: Partial<Clip>) => void;
+  onImportMusic: (f: File) => void;
+  onRemoveMusic: () => void;
+  onUpdateMusic: (patch: Partial<NonNullable<Project["music"]>>) => void;
   onClose: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const musicRef = useRef<HTMLAudioElement>(null);
+  const musicInputRef = useRef<HTMLInputElement>(null);
   const [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(true);
   const [elapsed, setElapsed] = useState(0);
+  const [lastMusicVolume, setLastMusicVolume] = useState(music?.volume && music.volume > 0 ? music.volume : 0.5);
   const cumStarts = useMemo(() => {
     const arr: number[] = [];
     let acc = 0;
@@ -1467,6 +1566,19 @@ function PreviewDialog({
 
   const currentClip = clips[index];
   const currentUrl = currentClip ? urls[currentClip.videoId] : undefined;
+  const currentMuted = masterMute || !currentClip?.keepAudio;
+  const currentVolume = Math.max(0, Math.min(1, (currentClip?.volume ?? 1) * masterVol));
+
+  useEffect(() => {
+    if (music?.volume && music.volume > 0) setLastMusicVolume(music.volume);
+  }, [music?.volume]);
+
+  useEffect(() => {
+    return () => {
+      videoRef.current?.pause();
+      musicRef.current?.pause();
+    };
+  }, []);
 
   // Load new clip on index change
   useEffect(() => {
@@ -1474,20 +1586,21 @@ function PreviewDialog({
     if (!v || !currentClip) return;
     const onLoaded = () => {
       v.currentTime = currentClip.start;
+      v.muted = currentMuted;
+      v.volume = currentVolume;
       if (playing) v.play().catch(() => {});
     };
     v.addEventListener("loadedmetadata", onLoaded, { once: true });
     return () => v.removeEventListener("loadedmetadata", onLoaded);
-  }, [index, currentClip, playing]);
+  }, [index, currentClip, currentMuted, currentVolume, playing]);
 
   // Apply mute/volume live
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !currentClip) return;
-    const muted = masterMute || !currentClip.keepAudio;
-    v.muted = muted;
-    v.volume = Math.max(0, Math.min(1, currentClip.volume * masterVol));
-  }, [currentClip, masterMute, masterVol]);
+    v.muted = currentMuted;
+    v.volume = currentVolume;
+  }, [currentClip, currentMuted, currentVolume]);
 
   // Music sync
   useEffect(() => {
@@ -1541,6 +1654,16 @@ function PreviewDialog({
     }
   }
 
+  function toggleMusicMute() {
+    if (!music) return;
+    if (music.volume > 0) {
+      setLastMusicVolume(music.volume);
+      onUpdateMusic({ volume: 0 });
+    } else {
+      onUpdateMusic({ volume: lastMusicVolume || 0.5 });
+    }
+  }
+
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-md">
@@ -1552,10 +1675,18 @@ function PreviewDialog({
             {currentUrl ? (
               <video
                 ref={videoRef}
-                key={currentClip?.id}
+                key={`${currentClip?.id}-${currentClip?.start}-${currentClip?.end}`}
                 src={currentUrl}
                 autoPlay
                 playsInline
+                muted={currentMuted}
+                onLoadedMetadata={(e) => {
+                  if (!currentClip) return;
+                  e.currentTarget.currentTime = currentClip.start;
+                  e.currentTarget.muted = currentMuted;
+                  e.currentTarget.volume = currentVolume;
+                  if (playing) e.currentTarget.play().catch(() => {});
+                }}
                 onTimeUpdate={handleTimeUpdate}
                 className="h-full w-full object-contain"
               />
@@ -1568,6 +1699,13 @@ function PreviewDialog({
               <audio ref={musicRef} src={urls[music.id]} />
             )}
           </div>
+          <input
+            ref={musicInputRef}
+            type="file"
+            accept="audio/*,.mp3,.wav,.aac,.m4a"
+            hidden
+            onChange={(e) => e.target.files?.[0] && onImportMusic(e.target.files[0])}
+          />
           <div className="flex items-center gap-2">
             <Button size="icon" variant="secondary" onClick={togglePlay}>
               {playing ? <PauseIcon className="h-4 w-4" /> : <PlayIcon className="h-4 w-4" />}
@@ -1579,11 +1717,91 @@ function PreviewDialog({
               {fmtTime(elapsed)} / {fmtTime(total)}
             </div>
           </div>
+          <div className="space-y-3 rounded-xl border border-border bg-background p-3">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="flex items-center gap-2">
+                {currentMuted ? <VolumeXIcon className="h-3.5 w-3.5" /> : <Volume2Icon className="h-3.5 w-3.5" />}
+                Current clip audio
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!currentClip}
+                onClick={() => currentClip && onUpdateClip(currentClip.id, { keepAudio: !currentClip.keepAudio })}
+              >
+                {currentClip?.keepAudio ? "Mute clip" : "Unmute clip"}
+              </Button>
+            </div>
+            <div>
+              <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                <span>All original audio</span>
+                <span>{masterMute ? "Muted" : `${Math.round(masterVol * 100)}%`}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="ghost" onClick={() => onMasterMuteChange(!masterMute)}>
+                  {masterMute ? "Unmute all" : "Mute all"}
+                </Button>
+                <Slider
+                  value={[masterVol * 100]}
+                  min={0}
+                  max={100}
+                  onValueChange={([v]) => onMasterVolChange(v / 100)}
+                />
+              </div>
+            </div>
+            <div className="space-y-2 border-t border-border pt-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="flex min-w-0 items-center gap-2">
+                  <Music2Icon className="h-3.5 w-3.5" />
+                  <span className="truncate">{music ? music.name : "No music added"}</span>
+                </span>
+                <div className="flex shrink-0 gap-1">
+                  <Button size="sm" variant="secondary" onClick={() => musicInputRef.current?.click()}>
+                    {music ? "Replace" : "Add"}
+                  </Button>
+                  {music && (
+                    <Button size="sm" variant="ghost" onClick={toggleMusicMute}>
+                      {music.volume > 0 ? "Mute" : "Unmute"}
+                    </Button>
+                  )}
+                  {music && (
+                    <Button size="sm" variant="ghost" onClick={onRemoveMusic}>
+                      Remove
+                    </Button>
+                  )}
+                </div>
+              </div>
+              {music && (
+                <>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>Music volume</span>
+                      <span>{Math.round(music.volume * 100)}%</span>
+                    </div>
+                    <Slider
+                      value={[music.volume * 100]}
+                      min={0}
+                      max={100}
+                      onValueChange={([v]) => onUpdateMusic({ volume: v / 100 })}
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={music.loop}
+                      onChange={(e) => onUpdateMusic({ loop: e.target.checked })}
+                    />
+                    Loop music
+                  </label>
+                </>
+              )}
+            </div>
+          </div>
           <div className="text-[11px] text-muted-foreground">
             Clip {index + 1} of {clips.length}
             {currentClip && ` · ${currentClip.name}`}
-            {masterMute && " · original audio muted"}
-            {music && ` · music ${Math.round(music.volume * 100)}%`}
+            {currentMuted && " · current clip muted"}
+            {music && music.volume > 0 && ` · music ${Math.round(music.volume * 100)}%`}
           </div>
         </div>
       </DialogContent>
