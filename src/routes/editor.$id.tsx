@@ -59,10 +59,74 @@ export const Route = createFileRoute("/editor/$id")({
 });
 
 type UrlMap = Record<string, string>;
+type FFmpegInstance = InstanceType<typeof import("@ffmpeg/ffmpeg").FFmpeg>;
+
+let exportFfmpegPromise: Promise<FFmpegInstance> | null = null;
+
+async function getExportFfmpeg(
+  onMessage: (message: string) => void,
+): Promise<FFmpegInstance> {
+  if (exportFfmpegPromise) return exportFfmpegPromise;
+
+  exportFfmpegPromise = (async () => {
+    const { FFmpeg } = await import("@ffmpeg/ffmpeg");
+    const { toBlobURL } = await import("@ffmpeg/util");
+    let lastErr: unknown = null;
+    const remoteCores = [
+      "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd",
+      "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd",
+    ];
+    const candidates = [
+      { label: "bundled", load: async () => ({ coreURL: ffmpegCoreUrl, wasmURL: ffmpegWasmUrl }) },
+      ...remoteCores.map((CORE) => ({
+        label: CORE,
+        load: async () => ({
+          coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
+          wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
+        }),
+      })),
+    ];
+
+    for (const candidate of candidates) {
+      const ffmpeg = new FFmpeg();
+      try {
+        const core = await candidate.load();
+        ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
+        await ffmpeg.load(core);
+        return ffmpeg;
+      } catch (err) {
+        lastErr = err;
+        console.warn("FFmpeg load failed from", candidate.label, err);
+        ffmpeg.terminate();
+      }
+    }
+
+    throw new Error(`Failed to load video exporter: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
+  })();
+
+  try {
+    return await exportFfmpegPromise;
+  } catch (err) {
+    exportFfmpegPromise = null;
+    onMessage(err instanceof Error ? err.message : "Failed to load video exporter");
+    throw err;
+  }
+}
+
+async function deleteFfmpegFiles(ffmpeg: FFmpegInstance, names: Iterable<string>) {
+  await Promise.all(
+    Array.from(names, (name) => ffmpeg.deleteFile(name).catch(() => undefined)),
+  );
+}
 
 function useProject(id: string) {
   const [project, setProject] = useState<Project | null>(null);
   const [urls, setUrls] = useState<UrlMap>({});
+  const urlsRef = useRef<UrlMap>({});
+
+  useEffect(() => {
+    urlsRef.current = urls;
+  }, [urls]);
 
   useEffect(() => {
     let cancelled = false;
@@ -78,10 +142,20 @@ function useProject(id: string) {
           },
         ),
       );
-      if (!cancelled) setUrls(Object.fromEntries(entries));
+      if (cancelled) {
+        for (const [, url] of entries) {
+          if (url) URL.revokeObjectURL(url);
+        }
+        return;
+      }
+      setUrls(Object.fromEntries(entries));
     })();
     return () => {
       cancelled = true;
+      for (const url of Object.values(urlsRef.current)) {
+        if (url) URL.revokeObjectURL(url);
+      }
+      urlsRef.current = {};
     };
   }, [id]);
 
@@ -96,12 +170,24 @@ function useProject(id: string) {
   const addBlob = useCallback(
     async (assetId: string, blob: Blob) => {
       await putBlob(id, assetId, blob);
-      setUrls((u) => ({ ...u, [assetId]: URL.createObjectURL(blob) }));
+      setUrls((u) => {
+        if (u[assetId]) URL.revokeObjectURL(u[assetId]);
+        return { ...u, [assetId]: URL.createObjectURL(blob) };
+      });
     },
     [id],
   );
 
-  return { project, setProject, update, urls, addBlob };
+  const removeUrl = useCallback((assetId: string) => {
+    setUrls((u) => {
+      if (!u[assetId]) return u;
+      URL.revokeObjectURL(u[assetId]);
+      const { [assetId]: _removed, ...rest } = u;
+      return rest;
+    });
+  }, []);
+
+  return { project, setProject, update, urls, addBlob, removeUrl };
 }
 
 async function probeVideo(file: File): Promise<{ duration: number; width: number; height: number }> {
@@ -142,7 +228,7 @@ async function probeAudio(file: File): Promise<{ duration: number }> {
 
 function Editor() {
   const { id } = Route.useParams();
-  const { project, update, urls, addBlob } = useProject(id);
+  const { project, update, urls, addBlob, removeUrl } = useProject(id);
   const nav = useNavigate();
 
   // Autosave
@@ -299,6 +385,7 @@ function Editor() {
                 return c && c.videoId !== vid;
               }),
             }));
+            removeUrl(vid);
             if (activeVideoId === vid) setActiveVideoId(null);
           }}
         />
@@ -330,7 +417,10 @@ function Editor() {
           onDuplicateClip={duplicateClip}
           onUpdateClip={updateClip}
           onImportMusic={onImportMusic}
-          onRemoveMusic={() => update((p) => ({ ...p, music: undefined }))}
+          onRemoveMusic={() => {
+            if (project.music) removeUrl(project.music.id);
+            update((p) => ({ ...p, music: undefined }));
+          }}
           onUpdateMusic={(patch) =>
             update((p) => (p.music ? { ...p, music: { ...p.music, ...patch } } : p))
           }
@@ -1208,50 +1298,33 @@ function ExportPanel({
 
   async function doExport() {
     if (clips.length === 0) return;
+    const createdFiles = new Set<string>();
+    let ffmpegForCleanup: FFmpegInstance | null = null;
+    let progressHandler: ((p: { progress: number }) => void) | null = null;
+    const startedAt = performance.now();
+    let lastMark = startedAt;
+    const mark = (label: string) => {
+      const now = performance.now();
+      console.info(
+        `[export] ${label}: ${((now - lastMark) / 1000).toFixed(2)}s, total ${((now - startedAt) / 1000).toFixed(2)}s`,
+      );
+      lastMark = now;
+    };
     try {
       if (outUrl) {
         URL.revokeObjectURL(outUrl);
         setOutUrl(null);
       }
       setStatus("loading");
+      setProgress(0);
       setMessage("Loading FFmpeg (first run downloads ~30MB)…");
-      const { FFmpeg } = await import("@ffmpeg/ffmpeg");
-      const { fetchFile, toBlobURL } = await import("@ffmpeg/util");
-      let loadedFfmpeg: InstanceType<typeof FFmpeg> | null = null;
-      let lastErr: unknown = null;
-      const remoteCores = [
-        "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd",
-        "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd",
-      ];
-      const candidates = [
-        { label: "bundled", load: async () => ({ coreURL: ffmpegCoreUrl, wasmURL: ffmpegWasmUrl }) },
-        ...remoteCores.map((CORE) => ({
-          label: CORE,
-          load: async () => ({
-            label: CORE,
-            coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
-            wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
-          }),
-        })),
-      ];
-      for (const candidate of candidates) {
-        const ffmpeg = new FFmpeg();
-        try {
-          const core = await candidate.load();
-          ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
-          await ffmpeg.load(core);
-          loadedFfmpeg = ffmpeg;
-          break;
-        } catch (err) {
-          lastErr = err;
-          console.warn("FFmpeg load failed from", candidate.label, err);
-          ffmpeg.terminate();
-        }
-      }
-      if (!loadedFfmpeg) throw new Error(`Failed to load video exporter: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
-      const ffmpeg = loadedFfmpeg;
+      const { fetchFile } = await import("@ffmpeg/util");
+      const ffmpeg = await getExportFfmpeg(setMessage);
+      ffmpegForCleanup = ffmpeg;
+      mark("FFmpeg ready");
 
-      ffmpeg.on("progress", (p) => setProgress(Math.min(100, Math.round(p.progress * 100))));
+      progressHandler = (p) => setProgress(Math.min(100, Math.round(p.progress * 100)));
+      ffmpeg.on("progress", progressHandler);
 
       setStatus("rendering");
       setMessage("Preparing source files…");
@@ -1261,9 +1334,11 @@ function ExportPanel({
       const hasAudio = new Map<string, boolean>();
       for (const vid of uniqueVids) {
         if (!urls[vid]) throw new Error("A clip source is missing. Re-import the video and try again.");
-        const blob = await (await fetch(urls[vid])).blob();
+        const blob = await getBlob(project.id, vid);
+        if (!blob) throw new Error("A clip source is missing. Re-import the video and try again.");
         const name = `src_${vid}.mp4`;
         await ffmpeg.writeFile(name, await fetchFile(blob));
+        createdFiles.add(name);
         vidFile.set(vid, name);
         const probeOut = `probe_${vid}.txt`;
         await ffmpeg.ffprobe([
@@ -1279,6 +1354,7 @@ function ExportPanel({
           "-o",
           probeOut,
         ]).catch(() => undefined);
+        createdFiles.add(probeOut);
         try {
           const probeData = (await ffmpeg.readFile(probeOut)) as Uint8Array;
           hasAudio.set(vid, new TextDecoder().decode(probeData).trim().length > 0);
@@ -1286,6 +1362,7 @@ function ExportPanel({
           hasAudio.set(vid, false);
         }
       }
+      mark("Prepared source files");
 
       // Cut each clip
       const outNames: string[] = [];
@@ -1339,6 +1416,7 @@ function ExportPanel({
         }
         args.push("-y", out);
         await ffmpeg.exec(args);
+        createdFiles.add(out);
 
         // Ensure every segment has a matching audio track for reliable concat.
         if (!useOriginalAudio) {
@@ -1366,15 +1444,18 @@ function ExportPanel({
             "-y",
             withAudio,
           ]);
+          createdFiles.add(withAudio);
           outNames.push(withAudio);
         } else {
           outNames.push(out);
         }
+        mark(`Cut clip ${i + 1}/${clips.length}`);
       }
 
       setMessage("Joining clips…");
       const listTxt = outNames.map((n) => `file '${n}'`).join("\n");
       await ffmpeg.writeFile("list.txt", new TextEncoder().encode(listTxt));
+      createdFiles.add("list.txt");
       const joined = "joined.mp4";
       await ffmpeg.exec([
         "-f",
@@ -1388,14 +1469,18 @@ function ExportPanel({
         "-y",
         joined,
       ]);
+      createdFiles.add(joined);
+      mark("Joined clips");
 
       let finalName = joined;
       if (project.music && urls[project.music.id] && project.music.volume > 0) {
         setMessage("Mixing music…");
-        const musicBlob = await (await fetch(urls[project.music.id])).blob();
+        const musicBlob = await getBlob(project.id, project.music.id);
+        if (!musicBlob) throw new Error("Music source is missing. Re-import the audio and try again.");
         const ext = project.music.name.split(".").pop()?.replace(/[^a-z0-9]/gi, "") || "dat";
         const musicName = `music.${ext}`;
         await ffmpeg.writeFile(musicName, await fetchFile(musicBlob));
+        createdFiles.add(musicName);
         const musicVol = project.music.volume;
         finalName = "final.mp4";
         const musicFilters = [
@@ -1430,6 +1515,8 @@ function ExportPanel({
           finalName,
         );
         await ffmpeg.exec(mixArgs);
+        createdFiles.add(finalName);
+        mark("Mixed music");
       }
 
       setMessage("Finalizing…");
@@ -1441,10 +1528,17 @@ function ExportPanel({
       setOutUrl(URL.createObjectURL(blob));
       setStatus("done");
       setMessage("");
+      mark("Finalized output");
     } catch (e) {
       console.error(e);
       setStatus("error");
       setMessage(e instanceof Error ? e.message : "Export failed");
+    } finally {
+      if (ffmpegForCleanup) {
+        if (progressHandler) ffmpegForCleanup.off("progress", progressHandler);
+        await deleteFfmpegFiles(ffmpegForCleanup, createdFiles);
+        mark("Cleaned FFmpeg workspace");
+      }
     }
   }
 
