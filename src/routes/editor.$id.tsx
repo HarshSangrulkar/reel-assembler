@@ -1235,7 +1235,6 @@ function ExportPanel({
       ];
       for (const candidate of candidates) {
         try {
-          ffmpeg?.terminate();
           ffmpeg = new FFmpeg();
           ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
           await ffmpeg.load({
