@@ -37,6 +37,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Slider } from "@/components/ui/slider";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   fmtSize,
   fmtTime,
@@ -698,6 +699,9 @@ function ReelPanel({
   onUpdateMusic: (patch: Partial<NonNullable<Project["music"]>>) => void;
 }) {
   const [tab, setTab] = useState<"reel" | "audio" | "ai" | "export">("reel");
+  const [masterMute, setMasterMute] = useState(false);
+  const [masterVol, setMasterVol] = useState(1);
+  const [showPreview, setShowPreview] = useState(false);
   const orderedClips = useMemo(
     () =>
       project.order
@@ -733,16 +737,68 @@ function ReelPanel({
 
       <div className="flex-1 overflow-y-auto p-3">
         {tab === "reel" && (
-          <ReelList
-            clips={orderedClips}
-            videos={project.videos}
-            urls={urls}
-            onReorder={onReorder}
-            onDelete={onDeleteClip}
-            onDuplicate={onDuplicateClip}
-            onUpdate={onUpdateClip}
-            totalDuration={totalDuration}
-          />
+          <div className="space-y-3">
+            {orderedClips.length > 0 && (
+              <>
+                <Button
+                  className="w-full"
+                  onClick={() => setShowPreview(true)}
+                  disabled={orderedClips.length === 0}
+                >
+                  <PlayIcon className="mr-2 h-4 w-4" />
+                  Preview Reel ({fmtTime(totalDuration)})
+                </Button>
+                <div className="rounded-xl border border-border bg-background p-3 space-y-3">
+                  <div className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
+                    Master Audio
+                  </div>
+                  <label className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-2">
+                      {masterMute ? <VolumeXIcon className="h-3.5 w-3.5" /> : <Volume2Icon className="h-3.5 w-3.5" />}
+                      Mute all original audio
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={masterMute}
+                      onChange={(e) => setMasterMute(e.target.checked)}
+                    />
+                  </label>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>Original audio volume</span>
+                      <span>{Math.round(masterVol * 100)}%</span>
+                    </div>
+                    <Slider
+                      value={[masterVol * 100]}
+                      min={0}
+                      max={100}
+                      onValueChange={([v]) => setMasterVol(v / 100)}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+            <ReelList
+              clips={orderedClips}
+              videos={project.videos}
+              urls={urls}
+              onReorder={onReorder}
+              onDelete={onDeleteClip}
+              onDuplicate={onDuplicateClip}
+              onUpdate={onUpdateClip}
+              totalDuration={totalDuration}
+            />
+            {showPreview && (
+              <PreviewDialog
+                clips={orderedClips}
+                urls={urls}
+                music={project.music}
+                masterMute={masterMute}
+                masterVol={masterVol}
+                onClose={() => setShowPreview(false)}
+              />
+            )}
+          </div>
         )}
         {tab === "audio" && (
           <AudioPanel
@@ -755,7 +811,14 @@ function ReelPanel({
         )}
         {tab === "ai" && <AIHelpers />}
         {tab === "export" && (
-          <ExportPanel project={project} urls={urls} clips={orderedClips} totalDuration={totalDuration} />
+          <ExportPanel
+            project={project}
+            urls={urls}
+            clips={orderedClips}
+            totalDuration={totalDuration}
+            masterMute={masterMute}
+            masterVol={masterVol}
+          />
         )}
       </div>
     </aside>
@@ -1104,11 +1167,15 @@ function ExportPanel({
   urls,
   clips,
   totalDuration,
+  masterMute,
+  masterVol,
 }: {
   project: Project;
   urls: UrlMap;
   clips: Clip[];
   totalDuration: number;
+  masterMute: boolean;
+  masterVol: number;
 }) {
   const [status, setStatus] = useState<"idle" | "loading" | "rendering" | "done" | "error">("idle");
   const [progress, setProgress] = useState(0);
@@ -1123,11 +1190,27 @@ function ExportPanel({
       const { FFmpeg } = await import("@ffmpeg/ffmpeg");
       const { fetchFile, toBlobURL } = await import("@ffmpeg/util");
       const ffmpeg = new FFmpeg();
-      const CORE = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
-      await ffmpeg.load({
-        coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
-        wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
-      });
+      ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
+      const CDNS = [
+        "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd",
+        "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd",
+      ];
+      let loaded = false;
+      let lastErr: unknown = null;
+      for (const CORE of CDNS) {
+        try {
+          await ffmpeg.load({
+            coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
+            wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
+          });
+          loaded = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          console.warn("FFmpeg load failed from", CORE, err);
+        }
+      }
+      if (!loaded) throw new Error(`Failed to load FFmpeg core: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
 
       ffmpeg.on("progress", (p) => setProgress(Math.min(100, Math.round(p.progress * 100))));
 
@@ -1168,10 +1251,11 @@ function ExportPanel({
           "-pix_fmt",
           "yuv420p",
         ];
-        if (c.keepAudio) {
+        const effVol = masterMute ? 0 : c.volume * masterVol;
+        if (c.keepAudio && !masterMute) {
           args.push(
             "-af",
-            `volume=${c.volume}`,
+            `volume=${effVol}`,
             "-c:a",
             "aac",
             "-b:a",
@@ -1187,7 +1271,7 @@ function ExportPanel({
         await ffmpeg.exec(args);
 
         // Ensure audio exists — re-encode with silence if muted
-        if (!c.keepAudio) {
+        if (!c.keepAudio || masterMute) {
           const withAudio = `c_${i}_a.mp4`;
           await ffmpeg.exec([
             "-f",
@@ -1346,5 +1430,163 @@ function Row({ k, v }: { k: string; v: string }) {
       <span className="text-muted-foreground">{k}</span>
       <span className="font-mono tabular-nums">{v}</span>
     </div>
+  );
+}
+
+/* ---------------- Reel preview player ---------------- */
+function PreviewDialog({
+  clips,
+  urls,
+  music,
+  masterMute,
+  masterVol,
+  onClose,
+}: {
+  clips: Clip[];
+  urls: UrlMap;
+  music: Project["music"];
+  masterMute: boolean;
+  masterVol: number;
+  onClose: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const musicRef = useRef<HTMLAudioElement>(null);
+  const [index, setIndex] = useState(0);
+  const [playing, setPlaying] = useState(true);
+  const [elapsed, setElapsed] = useState(0);
+  const cumStarts = useMemo(() => {
+    const arr: number[] = [];
+    let acc = 0;
+    for (const c of clips) {
+      arr.push(acc);
+      acc += Math.max(0, c.end - c.start);
+    }
+    return arr;
+  }, [clips]);
+  const total = cumStarts.length ? cumStarts[cumStarts.length - 1] + Math.max(0, clips[clips.length - 1].end - clips[clips.length - 1].start) : 0;
+
+  const currentClip = clips[index];
+  const currentUrl = currentClip ? urls[currentClip.videoId] : undefined;
+
+  // Load new clip on index change
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !currentClip) return;
+    const onLoaded = () => {
+      v.currentTime = currentClip.start;
+      if (playing) v.play().catch(() => {});
+    };
+    v.addEventListener("loadedmetadata", onLoaded, { once: true });
+    return () => v.removeEventListener("loadedmetadata", onLoaded);
+  }, [index, currentClip, playing]);
+
+  // Apply mute/volume live
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !currentClip) return;
+    const muted = masterMute || !currentClip.keepAudio;
+    v.muted = muted;
+    v.volume = Math.max(0, Math.min(1, currentClip.volume * masterVol));
+  }, [currentClip, masterMute, masterVol]);
+
+  // Music sync
+  useEffect(() => {
+    const m = musicRef.current;
+    if (!m || !music) return;
+    m.volume = music.volume;
+    m.loop = music.loop;
+    if (playing) m.play().catch(() => {});
+    else m.pause();
+  }, [music, playing]);
+
+  function handleTimeUpdate() {
+    const v = videoRef.current;
+    if (!v || !currentClip) return;
+    setElapsed(cumStarts[index] + Math.max(0, v.currentTime - currentClip.start));
+    if (v.currentTime >= currentClip.end - 0.02) {
+      if (index + 1 < clips.length) {
+        setIndex(index + 1);
+      } else {
+        v.pause();
+        setPlaying(false);
+        const m = musicRef.current;
+        if (m) m.pause();
+      }
+    }
+  }
+
+  function togglePlay() {
+    const v = videoRef.current;
+    const m = musicRef.current;
+    if (!v) return;
+    if (v.paused) {
+      v.play().catch(() => {});
+      m?.play().catch(() => {});
+      setPlaying(true);
+    } else {
+      v.pause();
+      m?.pause();
+      setPlaying(false);
+    }
+  }
+
+  function restart() {
+    setIndex(0);
+    setElapsed(0);
+    setPlaying(true);
+    const m = musicRef.current;
+    if (m) {
+      m.currentTime = 0;
+      m.play().catch(() => {});
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Reel Preview</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="relative mx-auto aspect-[9/16] w-full max-w-[300px] overflow-hidden rounded-xl bg-black">
+            {currentUrl ? (
+              <video
+                ref={videoRef}
+                key={currentClip?.id}
+                src={currentUrl}
+                autoPlay
+                playsInline
+                onTimeUpdate={handleTimeUpdate}
+                className="h-full w-full object-contain"
+              />
+            ) : (
+              <div className="grid h-full place-items-center text-xs text-muted-foreground">
+                No clips
+              </div>
+            )}
+            {music && urls[music.id] && (
+              <audio ref={musicRef} src={urls[music.id]} />
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="icon" variant="secondary" onClick={togglePlay}>
+              {playing ? <PauseIcon className="h-4 w-4" /> : <PlayIcon className="h-4 w-4" />}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={restart}>
+              Restart
+            </Button>
+            <div className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">
+              {fmtTime(elapsed)} / {fmtTime(total)}
+            </div>
+          </div>
+          <div className="text-[11px] text-muted-foreground">
+            Clip {index + 1} of {clips.length}
+            {currentClip && ` · ${currentClip.name}`}
+            {masterMute && " · original audio muted"}
+            {music && ` · music ${Math.round(music.volume * 100)}%`}
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
