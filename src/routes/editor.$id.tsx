@@ -1,0 +1,1350 @@
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeftIcon,
+  FilmIcon,
+  Music2Icon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+  SaveIcon,
+  Trash2Icon,
+  UploadIcon,
+  CopyIcon,
+  GripVerticalIcon,
+  DownloadIcon,
+  SparklesIcon,
+  ScissorsIcon,
+  Volume2Icon,
+  VolumeXIcon,
+} from "lucide-react";
+import {
+  DndContext,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import {
+  SortableContext,
+  arrayMove,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Slider } from "@/components/ui/slider";
+import {
+  fmtSize,
+  fmtTime,
+  getBlob,
+  getProject,
+  putBlob,
+  saveProject,
+  uid,
+  type Clip,
+  type Project,
+  type VideoAsset,
+} from "@/lib/db";
+
+export const Route = createFileRoute("/editor/$id")({
+  head: () => ({ meta: [{ title: "Editor — Reel Builder AI" }] }),
+  component: Editor,
+});
+
+type UrlMap = Record<string, string>;
+
+function useProject(id: string) {
+  const [project, setProject] = useState<Project | null>(null);
+  const [urls, setUrls] = useState<UrlMap>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const p = await getProject(id);
+      if (!p || cancelled) return;
+      setProject(p);
+      const entries = await Promise.all(
+        [...p.videos.map((v) => v.id), ...(p.music ? [p.music.id] : [])].map(
+          async (aid) => {
+            const b = await getBlob(p.id, aid);
+            return [aid, b ? URL.createObjectURL(b) : ""] as const;
+          },
+        ),
+      );
+      if (!cancelled) setUrls(Object.fromEntries(entries));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
+
+  const update = useCallback((patch: Partial<Project> | ((p: Project) => Project)) => {
+    setProject((cur) => {
+      if (!cur) return cur;
+      const next = typeof patch === "function" ? patch(cur) : { ...cur, ...patch };
+      return next;
+    });
+  }, []);
+
+  const addBlob = useCallback(
+    async (assetId: string, blob: Blob) => {
+      await putBlob(id, assetId, blob);
+      setUrls((u) => ({ ...u, [assetId]: URL.createObjectURL(blob) }));
+    },
+    [id],
+  );
+
+  return { project, setProject, update, urls, addBlob };
+}
+
+async function probeVideo(file: File): Promise<{ duration: number; width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    v.onloadedmetadata = () => {
+      const r = { duration: v.duration, width: v.videoWidth, height: v.videoHeight };
+      URL.revokeObjectURL(url);
+      resolve(r);
+    };
+    v.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not read video metadata"));
+    };
+    v.src = url;
+  });
+}
+
+async function probeAudio(file: File): Promise<{ duration: number }> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const a = document.createElement("audio");
+    a.preload = "metadata";
+    a.onloadedmetadata = () => {
+      const r = { duration: a.duration };
+      URL.revokeObjectURL(url);
+      resolve(r);
+    };
+    a.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not read audio metadata"));
+    };
+    a.src = url;
+  });
+}
+
+function Editor() {
+  const { id } = Route.useParams();
+  const { project, update, urls, addBlob } = useProject(id);
+  const nav = useNavigate();
+
+  // Autosave
+  useEffect(() => {
+    if (!project) return;
+    const t = setTimeout(() => {
+      saveProject(project).catch(() => {});
+    }, 400);
+    return () => clearTimeout(t);
+  }, [project]);
+
+  // Save shortcut
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (project) saveProject(project);
+      }
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [project]);
+
+  const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
+  useEffect(() => {
+    if (project && !activeVideoId && project.videos.length) {
+      setActiveVideoId(project.videos[0].id);
+    }
+  }, [project, activeVideoId]);
+
+  if (!project) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-background text-muted-foreground">
+        Loading project…
+      </div>
+    );
+  }
+
+  const activeVideo = project.videos.find((v) => v.id === activeVideoId) ?? null;
+
+  async function onImportVideos(files: FileList | File[]) {
+    const list = Array.from(files);
+    const added: VideoAsset[] = [];
+    for (const f of list) {
+      try {
+        const meta = await probeVideo(f);
+        const v: VideoAsset = {
+          id: uid(),
+          name: f.name,
+          size: f.size,
+          type: f.type || "video/mp4",
+          duration: meta.duration,
+          width: meta.width,
+          height: meta.height,
+        };
+        await addBlob(v.id, f);
+        added.push(v);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    if (added.length) {
+      update((p) => ({ ...p, videos: [...p.videos, ...added] }));
+      if (!activeVideoId) setActiveVideoId(added[0].id);
+    }
+  }
+
+  async function onImportMusic(file: File) {
+    try {
+      const { duration: _d } = await probeAudio(file);
+      const musicId = uid();
+      await addBlob(musicId, file);
+      update((p) => ({
+        ...p,
+        music: {
+          id: musicId,
+          name: file.name,
+          volume: 0.5,
+          fadeIn: 0,
+          fadeOut: 0,
+          start: 0,
+          loop: false,
+        },
+      }));
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function addClip(clip: Omit<Clip, "id" | "name"> & Partial<Pick<Clip, "id" | "name">>) {
+    const c: Clip = {
+      id: clip.id ?? uid(),
+      name: clip.name ?? `Clip ${project!.clips.length + 1}`,
+      videoId: clip.videoId,
+      start: clip.start,
+      end: clip.end,
+      keepAudio: clip.keepAudio ?? true,
+      volume: clip.volume ?? 1,
+      fadeIn: clip.fadeIn ?? 0,
+      fadeOut: clip.fadeOut ?? 0,
+    };
+    update((p) => ({ ...p, clips: [...p.clips, c], order: [...p.order, c.id] }));
+  }
+
+  function updateClip(clipId: string, patch: Partial<Clip>) {
+    update((p) => ({
+      ...p,
+      clips: p.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+    }));
+  }
+
+  function deleteClip(clipId: string) {
+    update((p) => ({
+      ...p,
+      clips: p.clips.filter((c) => c.id !== clipId),
+      order: p.order.filter((i) => i !== clipId),
+    }));
+  }
+
+  function duplicateClip(clipId: string) {
+    const c = project!.clips.find((x) => x.id === clipId);
+    if (!c) return;
+    const nc = { ...c, id: uid(), name: `${c.name} copy` };
+    update((p) => ({ ...p, clips: [...p.clips, nc], order: [...p.order, nc.id] }));
+  }
+
+  function reorder(oldIdx: number, newIdx: number) {
+    update((p) => ({ ...p, order: arrayMove(p.order, oldIdx, newIdx) }));
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
+      <TopBar
+        name={project.name}
+        onRename={(n) => update({ name: n })}
+        onBack={() => nav({ to: "/" })}
+        onSave={() => saveProject(project)}
+        platform={project.platform}
+      />
+      <div className="grid flex-1 gap-4 p-4 lg:grid-cols-[minmax(280px,320px)_1fr_minmax(300px,360px)]">
+        {/* LEFT: video library */}
+        <VideoPanel
+          project={project}
+          activeId={activeVideoId}
+          onSelect={setActiveVideoId}
+          onImport={onImportVideos}
+          onDelete={(vid) => {
+            update((p) => ({
+              ...p,
+              videos: p.videos.filter((v) => v.id !== vid),
+              clips: p.clips.filter((c) => c.videoId !== vid),
+              order: p.order.filter((cid) => {
+                const c = p.clips.find((x) => x.id === cid);
+                return c && c.videoId !== vid;
+              }),
+            }));
+            if (activeVideoId === vid) setActiveVideoId(null);
+          }}
+        />
+
+        {/* CENTER: preview + clip marker */}
+        <ClipMarker
+          video={activeVideo}
+          url={activeVideo ? urls[activeVideo.id] : undefined}
+          onAddClip={(start, end) =>
+            activeVideo &&
+            addClip({
+              videoId: activeVideo.id,
+              start,
+              end,
+              keepAudio: true,
+              volume: 1,
+              fadeIn: 0,
+              fadeOut: 0,
+            })
+          }
+        />
+
+        {/* RIGHT: reel assembly + music + export */}
+        <ReelPanel
+          project={project}
+          urls={urls}
+          onReorder={reorder}
+          onDeleteClip={deleteClip}
+          onDuplicateClip={duplicateClip}
+          onUpdateClip={updateClip}
+          onImportMusic={onImportMusic}
+          onRemoveMusic={() => update((p) => ({ ...p, music: undefined }))}
+          onUpdateMusic={(patch) =>
+            update((p) => (p.music ? { ...p, music: { ...p.music, ...patch } } : p))
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Top bar ---------------- */
+function TopBar({
+  name,
+  onRename,
+  onBack,
+  onSave,
+  platform,
+}: {
+  name: string;
+  onRename: (v: string) => void;
+  onBack: () => void;
+  onSave: () => void;
+  platform: string;
+}) {
+  return (
+    <header className="flex items-center justify-between border-b border-border bg-card/40 px-4 py-2.5">
+      <div className="flex items-center gap-3">
+        <Button variant="ghost" size="icon" onClick={onBack}>
+          <ArrowLeftIcon className="h-4 w-4" />
+        </Button>
+        <div className="grid h-8 w-8 place-items-center rounded-lg bg-primary/15 text-primary">
+          <FilmIcon className="h-4 w-4" />
+        </div>
+        <Input
+          className="h-8 w-64 border-transparent bg-transparent text-sm font-medium focus-visible:border-border"
+          value={name}
+          onChange={(e) => onRename(e.target.value)}
+        />
+        <span className="rounded-md bg-secondary px-2 py-0.5 text-xs capitalize text-muted-foreground">
+          {platform}
+        </span>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button variant="ghost" size="sm" onClick={onSave}>
+          <SaveIcon className="mr-1.5 h-3.5 w-3.5" /> Save
+        </Button>
+      </div>
+    </header>
+  );
+}
+
+/* ---------------- Video library ---------------- */
+function VideoPanel({
+  project,
+  activeId,
+  onSelect,
+  onImport,
+  onDelete,
+}: {
+  project: Project;
+  activeId: string | null;
+  onSelect: (id: string) => void;
+  onImport: (files: FileList | File[]) => void;
+  onDelete: (id: string) => void;
+}) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [drag, setDrag] = useState(false);
+
+  return (
+    <aside
+      className={`flex min-h-0 flex-col rounded-2xl border ${drag ? "border-primary" : "border-border"} bg-card`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDrag(true);
+      }}
+      onDragLeave={() => setDrag(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDrag(false);
+        if (e.dataTransfer.files.length) onImport(e.dataTransfer.files);
+      }}
+    >
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <h3 className="text-sm font-medium">Source Videos</h3>
+        <Button size="sm" variant="ghost" onClick={() => fileRef.current?.click()}>
+          <UploadIcon className="mr-1.5 h-3.5 w-3.5" /> Import
+        </Button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="video/*,.mkv,.webm"
+          multiple
+          hidden
+          onChange={(e) => e.target.files && onImport(e.target.files)}
+        />
+      </div>
+      <div className="flex-1 overflow-y-auto p-3">
+        {project.videos.length === 0 ? (
+          <div className="grid h-full place-items-center rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+            Drop videos here
+            <br />
+            or click Import
+          </div>
+        ) : (
+          <ul className="space-y-2">
+            {project.videos.map((v) => (
+              <li
+                key={v.id}
+                onClick={() => onSelect(v.id)}
+                className={`group cursor-pointer rounded-xl border p-3 transition ${
+                  activeId === v.id
+                    ? "border-primary bg-primary/5"
+                    : "border-border bg-background hover:border-accent"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium">{v.name}</div>
+                    <div className="mt-1 text-[11px] text-muted-foreground">
+                      {fmtTime(v.duration)} · {v.width}×{v.height} ·{" "}
+                      {v.width > v.height ? "landscape" : v.width < v.height ? "portrait" : "square"}{" "}
+                      · {fmtSize(v.size)}
+                    </div>
+                  </div>
+                  <button
+                    className="opacity-0 transition group-hover:opacity-100"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (confirm(`Remove "${v.name}"? Its clips will be removed too.`))
+                        onDelete(v.id);
+                    }}
+                  >
+                    <Trash2Icon className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+/* ---------------- Clip marker (center) ---------------- */
+function ClipMarker({
+  video,
+  url,
+  onAddClip,
+}: {
+  video: VideoAsset | null;
+  url: string | undefined;
+  onAddClip: (start: number, end: number) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [current, setCurrent] = useState(0);
+  const [rate, setRate] = useState(1);
+  const [start, setStart] = useState(0);
+  const [end, setEnd] = useState(0);
+
+  useEffect(() => {
+    setStart(0);
+    setEnd(video?.duration ?? 0);
+    setCurrent(0);
+  }, [video?.id, video?.duration]);
+
+  useEffect(() => {
+    if (!video) return;
+    const handler = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (t.tagName === "INPUT" || t.tagName === "TEXTAREA") return;
+      const v = videoRef.current;
+      if (!v) return;
+      if (e.key === " ") {
+        e.preventDefault();
+        v.paused ? v.play() : v.pause();
+      } else if (e.key === "s" || e.key === "S") {
+        setStart(v.currentTime);
+      } else if (e.key === "e" || e.key === "E") {
+        setEnd(v.currentTime);
+      } else if (e.key === "a" || e.key === "A") {
+        const s = Math.min(start, end);
+        const en = Math.max(start, end);
+        if (en - s > 0.05) onAddClip(s, en);
+      } else if (e.key === "ArrowLeft") {
+        v.currentTime = Math.max(0, v.currentTime - 0.033);
+      } else if (e.key === "ArrowRight") {
+        v.currentTime = Math.min(video.duration, v.currentTime + 0.033);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [video, start, end, onAddClip]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v) v.playbackRate = rate;
+  }, [rate, url]);
+
+  return (
+    <section className="flex min-h-0 flex-col rounded-2xl border border-border bg-card">
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <h3 className="text-sm font-medium">
+          {video ? video.name : "Preview"}
+        </h3>
+        <span className="text-xs text-muted-foreground">
+          Space play · S start · E end · A add
+        </span>
+      </div>
+
+      <div className="flex flex-1 flex-col p-4">
+        <div className="relative mx-auto flex w-full max-w-[420px] flex-1 items-center justify-center overflow-hidden rounded-xl bg-black">
+          {video && url ? (
+            <video
+              ref={videoRef}
+              src={url}
+              className="max-h-[60vh] w-full object-contain"
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+              onLoadedMetadata={(e) => {
+                e.currentTarget.playbackRate = rate;
+              }}
+              controls={false}
+            />
+          ) : (
+            <div className="p-8 text-center text-sm text-muted-foreground">
+              Import a video to start marking clips.
+            </div>
+          )}
+        </div>
+
+        {video && (
+          <div className="mt-4 space-y-3">
+            <div className="flex items-center gap-3">
+              <Button
+                size="icon"
+                variant="secondary"
+                onClick={() => {
+                  const v = videoRef.current;
+                  if (!v) return;
+                  v.paused ? v.play() : v.pause();
+                }}
+              >
+                {playing ? <PauseIcon className="h-4 w-4" /> : <PlayIcon className="h-4 w-4" />}
+              </Button>
+              <div className="min-w-[110px] font-mono text-xs tabular-nums text-muted-foreground">
+                {fmtTime(current)} / {fmtTime(video.duration)}
+              </div>
+              <Slider
+                value={[current]}
+                min={0}
+                max={video.duration}
+                step={0.01}
+                onValueChange={([v]) => {
+                  const el = videoRef.current;
+                  if (el) el.currentTime = v;
+                }}
+                className="flex-1"
+              />
+              <select
+                value={rate}
+                onChange={(e) => setRate(parseFloat(e.target.value))}
+                className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+              >
+                {[0.25, 0.5, 1, 1.5, 2].map((r) => (
+                  <option key={r} value={r}>
+                    {r}x
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Trim range */}
+            <div className="rounded-xl border border-border bg-background p-3">
+              <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
+                <span>Clip range</span>
+                <span className="font-mono tabular-nums">
+                  {fmtTime(start)} → {fmtTime(end)}  ({fmtTime(Math.max(0, end - start))})
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setStart(videoRef.current?.currentTime ?? 0)}
+                >
+                  Set Start
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setEnd(videoRef.current?.currentTime ?? video.duration)}
+                >
+                  Set End
+                </Button>
+                <div className="flex-1" />
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    const s = Math.min(start, end);
+                    const en = Math.max(start, end);
+                    if (en - s > 0.05) onAddClip(s, en);
+                  }}
+                >
+                  <PlusIcon className="mr-1 h-3.5 w-3.5" /> Add Clip
+                </Button>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <TimeInput label="Start" value={start} onChange={setStart} max={video.duration} />
+                <TimeInput label="End" value={end} onChange={setEnd} max={video.duration} />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function TimeInput({
+  label,
+  value,
+  onChange,
+  max,
+}: {
+  label: string;
+  value: number;
+  onChange: (v: number) => void;
+  max: number;
+}) {
+  return (
+    <label className="flex items-center gap-2 rounded-md border border-border bg-card px-2 py-1 text-xs">
+      <span className="text-muted-foreground">{label}</span>
+      <input
+        type="number"
+        min={0}
+        max={max}
+        step={0.01}
+        value={Number(value.toFixed(2))}
+        onChange={(e) => onChange(Math.max(0, Math.min(max, parseFloat(e.target.value) || 0)))}
+        className="w-full bg-transparent font-mono tabular-nums outline-none"
+      />
+    </label>
+  );
+}
+
+/* ---------------- Reel assembly + music + export ---------------- */
+function ReelPanel({
+  project,
+  urls,
+  onReorder,
+  onDeleteClip,
+  onDuplicateClip,
+  onUpdateClip,
+  onImportMusic,
+  onRemoveMusic,
+  onUpdateMusic,
+}: {
+  project: Project;
+  urls: UrlMap;
+  onReorder: (oldIdx: number, newIdx: number) => void;
+  onDeleteClip: (id: string) => void;
+  onDuplicateClip: (id: string) => void;
+  onUpdateClip: (id: string, patch: Partial<Clip>) => void;
+  onImportMusic: (f: File) => void;
+  onRemoveMusic: () => void;
+  onUpdateMusic: (patch: Partial<NonNullable<Project["music"]>>) => void;
+}) {
+  const [tab, setTab] = useState<"reel" | "audio" | "ai" | "export">("reel");
+  const orderedClips = useMemo(
+    () =>
+      project.order
+        .map((id) => project.clips.find((c) => c.id === id))
+        .filter(Boolean) as Clip[],
+    [project.order, project.clips],
+  );
+  const totalDuration = orderedClips.reduce((s, c) => s + (c.end - c.start), 0);
+
+  return (
+    <aside className="flex min-h-0 flex-col rounded-2xl border border-border bg-card">
+      <nav className="flex items-center gap-1 border-b border-border p-1.5">
+        {(
+          [
+            ["reel", "My Reel", FilmIcon],
+            ["audio", "Audio", Music2Icon],
+            ["ai", "AI Helpers", SparklesIcon],
+            ["export", "Export", DownloadIcon],
+          ] as const
+        ).map(([id, label, Icon]) => (
+          <button
+            key={id}
+            onClick={() => setTab(id)}
+            className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs transition ${
+              tab === id ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" />
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="flex-1 overflow-y-auto p-3">
+        {tab === "reel" && (
+          <ReelList
+            clips={orderedClips}
+            videos={project.videos}
+            urls={urls}
+            onReorder={onReorder}
+            onDelete={onDeleteClip}
+            onDuplicate={onDuplicateClip}
+            onUpdate={onUpdateClip}
+            totalDuration={totalDuration}
+          />
+        )}
+        {tab === "audio" && (
+          <AudioPanel
+            project={project}
+            url={project.music ? urls[project.music.id] : undefined}
+            onImport={onImportMusic}
+            onRemove={onRemoveMusic}
+            onUpdate={onUpdateMusic}
+          />
+        )}
+        {tab === "ai" && <AIHelpers />}
+        {tab === "export" && (
+          <ExportPanel project={project} urls={urls} clips={orderedClips} totalDuration={totalDuration} />
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function ReelList({
+  clips,
+  videos,
+  urls,
+  onReorder,
+  onDelete,
+  onDuplicate,
+  onUpdate,
+  totalDuration,
+}: {
+  clips: Clip[];
+  videos: VideoAsset[];
+  urls: UrlMap;
+  onReorder: (o: number, n: number) => void;
+  onDelete: (id: string) => void;
+  onDuplicate: (id: string) => void;
+  onUpdate: (id: string, patch: Partial<Clip>) => void;
+  totalDuration: number;
+}) {
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  function onDragEnd(e: DragEndEvent) {
+    const { active, over } = e;
+    if (!over || active.id === over.id) return;
+    const oldIdx = clips.findIndex((c) => c.id === active.id);
+    const newIdx = clips.findIndex((c) => c.id === over.id);
+    if (oldIdx !== -1 && newIdx !== -1) onReorder(oldIdx, newIdx);
+  }
+
+  if (clips.length === 0) {
+    return (
+      <div className="grid h-full place-items-center rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+        No clips yet.
+        <br />
+        Mark start/end and press <kbd className="mx-1 rounded bg-secondary px-1">A</kbd> to add.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
+        <span>{clips.length} clips</span>
+        <span className="font-mono tabular-nums">{fmtTime(totalDuration)} total</span>
+      </div>
+      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+        <SortableContext items={clips.map((c) => c.id)} strategy={verticalListSortingStrategy}>
+          <ul className="space-y-2">
+            {clips.map((c, i) => (
+              <SortableClipCard
+                key={c.id}
+                clip={c}
+                index={i}
+                video={videos.find((v) => v.id === c.videoId)}
+                url={urls[c.videoId]}
+                expanded={expandedId === c.id}
+                onExpand={() => setExpandedId(expandedId === c.id ? null : c.id)}
+                onDelete={() => onDelete(c.id)}
+                onDuplicate={() => onDuplicate(c.id)}
+                onUpdate={(p) => onUpdate(c.id, p)}
+              />
+            ))}
+          </ul>
+        </SortableContext>
+      </DndContext>
+    </div>
+  );
+}
+
+function SortableClipCard({
+  clip,
+  index,
+  video,
+  url,
+  expanded,
+  onExpand,
+  onDelete,
+  onDuplicate,
+  onUpdate,
+}: {
+  clip: Clip;
+  index: number;
+  video?: VideoAsset;
+  url?: string;
+  expanded: boolean;
+  onExpand: () => void;
+  onDelete: () => void;
+  onDuplicate: () => void;
+  onUpdate: (p: Partial<Clip>) => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: clip.id,
+  });
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.6 : 1,
+  };
+  const dur = Math.max(0, clip.end - clip.start);
+
+  return (
+    <li
+      ref={setNodeRef}
+      style={style}
+      className="rounded-xl border border-border bg-background"
+    >
+      <div className="flex items-center gap-2 p-2.5">
+        <button
+          {...attributes}
+          {...listeners}
+          className="cursor-grab p-1 text-muted-foreground hover:text-foreground"
+        >
+          <GripVerticalIcon className="h-4 w-4" />
+        </button>
+        <span className="grid h-6 w-6 place-items-center rounded-md bg-secondary text-[10px] font-medium">
+          {index + 1}
+        </span>
+        <button className="flex-1 min-w-0 text-left" onClick={onExpand}>
+          <div className="truncate text-sm font-medium">{clip.name}</div>
+          <div className="truncate text-[11px] text-muted-foreground">
+            {video?.name ?? "missing"} · {fmtTime(clip.start)}–{fmtTime(clip.end)} ({fmtTime(dur)})
+          </div>
+        </button>
+        <button
+          className="p-1 text-muted-foreground hover:text-foreground"
+          onClick={() => onUpdate({ keepAudio: !clip.keepAudio })}
+          title={clip.keepAudio ? "Mute" : "Unmute"}
+        >
+          {clip.keepAudio ? <Volume2Icon className="h-3.5 w-3.5" /> : <VolumeXIcon className="h-3.5 w-3.5" />}
+        </button>
+        <button className="p-1 text-muted-foreground hover:text-foreground" onClick={onDuplicate}>
+          <CopyIcon className="h-3.5 w-3.5" />
+        </button>
+        <button className="p-1 text-muted-foreground hover:text-destructive" onClick={onDelete}>
+          <Trash2Icon className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {expanded && (
+        <div className="space-y-3 border-t border-border p-3">
+          <Input
+            value={clip.name}
+            onChange={(e) => onUpdate({ name: e.target.value })}
+            className="h-8 text-sm"
+          />
+          {video && (
+            <div className="grid grid-cols-2 gap-2">
+              <TimeInput
+                label="Start"
+                value={clip.start}
+                max={video.duration}
+                onChange={(v) => onUpdate({ start: Math.min(v, clip.end - 0.05) })}
+              />
+              <TimeInput
+                label="End"
+                value={clip.end}
+                max={video.duration}
+                onChange={(v) => onUpdate({ end: Math.max(v, clip.start + 0.05) })}
+              />
+            </div>
+          )}
+          {url && (
+            <video
+              src={`${url}#t=${clip.start},${clip.end}`}
+              controls
+              className="w-full rounded-md bg-black"
+            />
+          )}
+          <div>
+            <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>Volume</span>
+              <span>{Math.round(clip.volume * 100)}%</span>
+            </div>
+            <Slider
+              value={[clip.volume * 100]}
+              min={0}
+              max={100}
+              onValueChange={([v]) => onUpdate({ volume: v / 100 })}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="text-[11px] text-muted-foreground">
+              Fade in (s)
+              <Input
+                type="number"
+                step={0.05}
+                min={0}
+                value={clip.fadeIn}
+                onChange={(e) => onUpdate({ fadeIn: Math.max(0, parseFloat(e.target.value) || 0) })}
+                className="mt-1 h-8"
+              />
+            </label>
+            <label className="text-[11px] text-muted-foreground">
+              Fade out (s)
+              <Input
+                type="number"
+                step={0.05}
+                min={0}
+                value={clip.fadeOut}
+                onChange={(e) => onUpdate({ fadeOut: Math.max(0, parseFloat(e.target.value) || 0) })}
+                className="mt-1 h-8"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function AudioPanel({
+  project,
+  url,
+  onImport,
+  onRemove,
+  onUpdate,
+}: {
+  project: Project;
+  url?: string;
+  onImport: (f: File) => void;
+  onRemove: () => void;
+  onUpdate: (p: Partial<NonNullable<Project["music"]>>) => void;
+}) {
+  const inp = useRef<HTMLInputElement>(null);
+  return (
+    <div className="space-y-4">
+      <input
+        ref={inp}
+        type="file"
+        accept="audio/*,.mp3,.wav,.aac,.m4a"
+        hidden
+        onChange={(e) => e.target.files?.[0] && onImport(e.target.files[0])}
+      />
+      {!project.music ? (
+        <button
+          onClick={() => inp.current?.click()}
+          className="grid w-full place-items-center rounded-xl border border-dashed border-border p-8 text-sm text-muted-foreground hover:border-primary hover:text-foreground"
+        >
+          <Music2Icon className="mb-2 h-5 w-5" />
+          Add background music
+        </button>
+      ) : (
+        <div className="space-y-4 rounded-xl border border-border bg-background p-3">
+          <div className="flex items-center gap-2">
+            <Music2Icon className="h-4 w-4 text-primary" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-medium">{project.music.name}</div>
+            </div>
+            <button onClick={() => inp.current?.click()} className="text-xs text-muted-foreground hover:text-foreground">
+              Replace
+            </button>
+            <button onClick={onRemove} className="p-1 text-muted-foreground hover:text-destructive">
+              <Trash2Icon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {url && <audio src={url} controls className="w-full" />}
+          <div>
+            <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>Music volume</span>
+              <span>{Math.round(project.music.volume * 100)}%</span>
+            </div>
+            <Slider
+              value={[project.music.volume * 100]}
+              min={0}
+              max={100}
+              onValueChange={([v]) => onUpdate({ volume: v / 100 })}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="text-[11px] text-muted-foreground">
+              Fade in (s)
+              <Input
+                type="number"
+                step={0.1}
+                min={0}
+                value={project.music.fadeIn}
+                onChange={(e) => onUpdate({ fadeIn: Math.max(0, parseFloat(e.target.value) || 0) })}
+                className="mt-1 h-8"
+              />
+            </label>
+            <label className="text-[11px] text-muted-foreground">
+              Fade out (s)
+              <Input
+                type="number"
+                step={0.1}
+                min={0}
+                value={project.music.fadeOut}
+                onChange={(e) => onUpdate({ fadeOut: Math.max(0, parseFloat(e.target.value) || 0) })}
+                className="mt-1 h-8"
+              />
+            </label>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={project.music.loop}
+              onChange={(e) => onUpdate({ loop: e.target.checked })}
+            />
+            Loop music if reel is longer
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AIHelpers() {
+  const items: [string, string][] = [
+    ["Remove Silent Gaps", "Trim long silent pauses from selected clips."],
+    ["Normalize Audio", "Equalize volume across all clips."],
+    ["Smooth Audio", "Reduce sudden changes between clips."],
+    ["Sync Cuts to Music", "Nudge cut points to match music beats."],
+    ["Suggest Transitions", "Recommend cut / fade / cross-dissolve."],
+  ];
+  return (
+    <div className="space-y-2">
+      <p className="px-1 pb-1 text-[11px] text-muted-foreground">
+        Optional one-click enhancements. Coming soon — these live in the desktop build.
+      </p>
+      {items.map(([t, d]) => (
+        <button
+          key={t}
+          disabled
+          className="flex w-full items-start gap-3 rounded-xl border border-border bg-background p-3 text-left opacity-60"
+        >
+          <SparklesIcon className="mt-0.5 h-4 w-4 text-primary" />
+          <div>
+            <div className="text-sm font-medium">{t}</div>
+            <div className="text-[11px] text-muted-foreground">{d}</div>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* ---------------- Export panel ---------------- */
+function ExportPanel({
+  project,
+  urls,
+  clips,
+  totalDuration,
+}: {
+  project: Project;
+  urls: UrlMap;
+  clips: Clip[];
+  totalDuration: number;
+}) {
+  const [status, setStatus] = useState<"idle" | "loading" | "rendering" | "done" | "error">("idle");
+  const [progress, setProgress] = useState(0);
+  const [message, setMessage] = useState<string>("");
+  const [outUrl, setOutUrl] = useState<string | null>(null);
+
+  async function doExport() {
+    if (clips.length === 0) return;
+    try {
+      setStatus("loading");
+      setMessage("Loading FFmpeg (first run downloads ~30MB)…");
+      const { FFmpeg } = await import("@ffmpeg/ffmpeg");
+      const { fetchFile, toBlobURL } = await import("@ffmpeg/util");
+      const ffmpeg = new FFmpeg();
+      const CORE = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
+      await ffmpeg.load({
+        coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
+        wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
+      });
+
+      ffmpeg.on("progress", (p) => setProgress(Math.min(100, Math.round(p.progress * 100))));
+
+      setStatus("rendering");
+      setMessage("Preparing source files…");
+      // Write each unique video once
+      const uniqueVids = Array.from(new Set(clips.map((c) => c.videoId)));
+      const vidFile = new Map<string, string>();
+      for (const vid of uniqueVids) {
+        const blob = await (await fetch(urls[vid])).blob();
+        const name = `src_${vid}.mp4`;
+        await ffmpeg.writeFile(name, await fetchFile(blob));
+        vidFile.set(vid, name);
+      }
+
+      // Cut each clip
+      const outNames: string[] = [];
+      for (let i = 0; i < clips.length; i++) {
+        const c = clips[i];
+        setMessage(`Cutting clip ${i + 1}/${clips.length}…`);
+        const out = `c_${i}.mp4`;
+        const dur = Math.max(0.05, c.end - c.start);
+        const src = vidFile.get(c.videoId)!;
+        const vf = `scale=${project.width}:${project.height}:force_original_aspect_ratio=decrease,pad=${project.width}:${project.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${project.fps}`;
+        const args = [
+          "-ss",
+          c.start.toString(),
+          "-i",
+          src,
+          "-t",
+          dur.toString(),
+          "-vf",
+          vf,
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-pix_fmt",
+          "yuv420p",
+        ];
+        if (c.keepAudio) {
+          args.push(
+            "-af",
+            `volume=${c.volume}`,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "44100",
+          );
+        } else {
+          args.push("-an");
+          // still need an audio track for concat consistency: add silence
+        }
+        args.push("-y", out);
+        await ffmpeg.exec(args);
+
+        // Ensure audio exists — re-encode with silence if muted
+        if (!c.keepAudio) {
+          const withAudio = `c_${i}_a.mp4`;
+          await ffmpeg.exec([
+            "-f",
+            "lavfi",
+            "-i",
+            `anullsrc=r=44100:cl=stereo`,
+            "-i",
+            out,
+            "-shortest",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-y",
+            withAudio,
+          ]);
+          outNames.push(withAudio);
+        } else {
+          outNames.push(out);
+        }
+      }
+
+      setMessage("Joining clips…");
+      const listTxt = outNames.map((n) => `file '${n}'`).join("\n");
+      await ffmpeg.writeFile("list.txt", new TextEncoder().encode(listTxt));
+      const joined = "joined.mp4";
+      await ffmpeg.exec([
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        "list.txt",
+        "-c",
+        "copy",
+        "-y",
+        joined,
+      ]);
+
+      let finalName = joined;
+      if (project.music && urls[project.music.id]) {
+        setMessage("Mixing music…");
+        const musicBlob = await (await fetch(urls[project.music.id])).blob();
+        await ffmpeg.writeFile("music.dat", await fetchFile(musicBlob));
+        const musicVol = project.music.volume;
+        finalName = "final.mp4";
+        await ffmpeg.exec([
+          "-i",
+          joined,
+          "-stream_loop",
+          project.music.loop ? "-1" : "0",
+          "-i",
+          "music.dat",
+          "-filter_complex",
+          `[1:a]volume=${musicVol}[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0[a]`,
+          "-map",
+          "0:v",
+          "-map",
+          "[a]",
+          "-c:v",
+          "copy",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-shortest",
+          "-y",
+          finalName,
+        ]);
+      }
+
+      setMessage("Finalizing…");
+      const data = (await ffmpeg.readFile(finalName)) as Uint8Array;
+      // Copy into a fresh ArrayBuffer so Blob accepts a plain ArrayBuffer, not ArrayBufferLike.
+      const ab = new ArrayBuffer(data.byteLength);
+      new Uint8Array(ab).set(data);
+      const blob = new Blob([ab], { type: "video/mp4" });
+      setOutUrl(URL.createObjectURL(blob));
+      setStatus("done");
+      setMessage("");
+    } catch (e) {
+      console.error(e);
+      setStatus("error");
+      setMessage(e instanceof Error ? e.message : "Export failed");
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-border bg-background p-3 text-sm">
+        <Row k="Clips" v={clips.length.toString()} />
+        <Row k="Duration" v={fmtTime(totalDuration)} />
+        <Row k="Output" v={`${project.width}×${project.height} @ ${project.fps}fps`} />
+        <Row k="Format" v="MP4 · H.264 · AAC" />
+      </div>
+
+      {status === "idle" && (
+        <Button className="w-full" disabled={clips.length === 0} onClick={doExport}>
+          <DownloadIcon className="mr-2 h-4 w-4" /> Generate Reel
+        </Button>
+      )}
+      {(status === "loading" || status === "rendering") && (
+        <div className="space-y-2 rounded-xl border border-border bg-background p-3">
+          <div className="flex items-center gap-2 text-sm">
+            <ScissorsIcon className="h-3.5 w-3.5 animate-pulse text-primary" />
+            <span>{message || "Rendering…"}</span>
+          </div>
+          <div className="h-2 overflow-hidden rounded-full bg-secondary">
+            <div
+              className="h-full bg-primary transition-all"
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+        </div>
+      )}
+      {status === "done" && outUrl && (
+        <div className="space-y-3 rounded-xl border border-border bg-background p-3">
+          <video src={outUrl} controls className="w-full rounded-md bg-black" />
+          <div className="flex gap-2">
+            <a href={outUrl} download={`${project.name}.mp4`} className="flex-1">
+              <Button className="w-full" size="sm">
+                <DownloadIcon className="mr-1.5 h-3.5 w-3.5" /> Download
+              </Button>
+            </a>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setStatus("idle");
+                setOutUrl(null);
+                setProgress(0);
+              }}
+            >
+              Export Again
+            </Button>
+          </div>
+        </div>
+      )}
+      {status === "error" && (
+        <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+          {message}
+          <Button size="sm" variant="ghost" className="mt-2" onClick={() => setStatus("idle")}>
+            Try again
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Row({ k, v }: { k: string; v: string }) {
+  return (
+    <div className="flex items-center justify-between py-0.5 text-xs">
+      <span className="text-muted-foreground">{k}</span>
+      <span className="font-mono tabular-nums">{v}</span>
+    </div>
+  );
+}
