@@ -1217,38 +1217,39 @@ function ExportPanel({
       setMessage("Loading FFmpeg (first run downloads ~30MB)…");
       const { FFmpeg } = await import("@ffmpeg/ffmpeg");
       const { fetchFile, toBlobURL } = await import("@ffmpeg/util");
-      let ffmpeg: InstanceType<typeof FFmpeg> | null = null;
+      let loadedFfmpeg: InstanceType<typeof FFmpeg> | null = null;
       let lastErr: unknown = null;
       const remoteCores = [
         "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd",
         "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd",
       ];
       const candidates = [
-        { label: "bundled", coreURL: ffmpegCoreUrl, wasmURL: ffmpegWasmUrl },
-        ...(await Promise.all(
-          remoteCores.map(async (CORE) => ({
+        { label: "bundled", load: async () => ({ coreURL: ffmpegCoreUrl, wasmURL: ffmpegWasmUrl }) },
+        ...remoteCores.map((CORE) => ({
+          label: CORE,
+          load: async () => ({
             label: CORE,
             coreURL: await toBlobURL(`${CORE}/ffmpeg-core.js`, "text/javascript"),
             wasmURL: await toBlobURL(`${CORE}/ffmpeg-core.wasm`, "application/wasm"),
-          })),
-        )),
+          }),
+        })),
       ];
       for (const candidate of candidates) {
+        const ffmpeg = new FFmpeg();
         try {
-          ffmpeg = new FFmpeg();
+          const core = await candidate.load();
           ffmpeg.on("log", ({ message }) => console.log("[ffmpeg]", message));
-          await ffmpeg.load({
-            coreURL: candidate.coreURL,
-            wasmURL: candidate.wasmURL,
-          });
+          await ffmpeg.load(core);
+          loadedFfmpeg = ffmpeg;
           break;
         } catch (err) {
           lastErr = err;
           console.warn("FFmpeg load failed from", candidate.label, err);
-          ffmpeg = null;
+          ffmpeg.terminate();
         }
       }
-      if (!ffmpeg) throw new Error(`Failed to load video exporter: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
+      if (!loadedFfmpeg) throw new Error(`Failed to load video exporter: ${lastErr instanceof Error ? lastErr.message : "network error"}`);
+      const ffmpeg = loadedFfmpeg;
 
       ffmpeg.on("progress", (p) => setProgress(Math.min(100, Math.round(p.progress * 100))));
 
